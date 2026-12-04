@@ -16,9 +16,10 @@ Regras:
 
 from __future__ import annotations
 
+import math
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .schemas import Caixa, CelulaTabela, CodigoFalha
@@ -33,12 +34,25 @@ class Ancora:
 
 
 class ErroAncora(RuntimeError):
-    """Ancora ausente ou sem confianca suficiente."""
+    """Ancora ausente ou sem confianca suficiente.
 
-    def __init__(self, codigo: CodigoFalha, mensagem: str) -> None:
+    ``recuperavel_por_geometria`` indica que a falha veio da leitura do texto
+    (rotulo ausente ou cabecalho incompleto) e que a estrutura da grade pode
+    ser consultada como alternativa. Falhas de ambiguidade ou de conteudo
+    sobre os registros nunca sao recuperaveis: continuam bloqueando.
+    """
+
+    def __init__(
+        self,
+        codigo: CodigoFalha,
+        mensagem: str,
+        *,
+        recuperavel_por_geometria: bool = False,
+    ) -> None:
         super().__init__(mensagem)
         self.codigo = codigo
         self.mensagem = mensagem
+        self.recuperavel_por_geometria = recuperavel_por_geometria
 
 
 # Aceita 1a/1o/1o/1/2a... e variacoes de OCR. Depois de ``_sem_acento``
@@ -238,6 +252,7 @@ def ancora_modelo2(
         raise ErroAncora(
             CodigoFalha.ANCHOR_NOT_FOUND,
             "Ancora de saida nao encontrada no cabecalho.",
+            recuperavel_por_geometria=True,
         )
 
     alturas = sorted(caixa.altura for caixa in saidas)
@@ -276,6 +291,7 @@ def ancora_modelo2(
         raise ErroAncora(
             CodigoFalha.ANCHOR_NOT_CONFIDENT,
             "Saida encontrada, mas o cabecalho da tabela esta incompleto.",
+            recuperavel_por_geometria=True,
         )
 
     topo = min(caixa.y for caixa in rotulos)
@@ -502,3 +518,271 @@ def _fracao_faixa(
         if chroma >= 18 and brilho <= 220:
             coloridos += 1
     return coloridos / total if total else 0.0
+
+
+# ---------------------------------------------------------------------------
+# Ancora geometrica (alternativa estrutural, apenas Modelo 1 e Modelo 2)
+# ---------------------------------------------------------------------------
+
+AVISO_ANCORA_GEOMETRICA = "ANCHOR_GEOMETRIC"
+ORIGEM_GEOMETRIA_MODELO1 = "GEOMETRIA_TABELA_MODELO1"
+ORIGEM_GEOMETRIA_MODELO2 = "GEOMETRIA_GRADE_MODELO2"
+
+# Todos os limites abaixo sao relativos (altura/largura medianas das celulas
+# ou largura da tabela); nenhum depende da resolucao da imagem.
+_MIN_LINHAS_GRADE = 6
+_MIN_COLUNAS_GRADE = 4
+_MIN_DADOS_GRADE = 3
+_COBERTURA_MIN_GRADE = 0.6
+_DERIVA_MAX_GRADE = 1.5  # em alturas de celula; acima disso a grade e incerta
+
+
+def _mediana(valores: list[float]) -> float:
+    ordenados = sorted(valores)
+    return ordenados[len(ordenados) // 2]
+
+
+def _agrupar_colunas(caixas: list[Caixa], folga: float) -> list[list[Caixa]]:
+    """Agrupa celulas pelo centro horizontal.
+
+    Cada celula entra na coluna cujo centro medio esta a ate ``folga`` dela. A
+    comparacao e com a media da coluna (e nao com a ultima celula), para que
+    celulas de larguras diferentes nao encadeiem colunas vizinhas em uma so.
+    """
+    colunas: list[list[Caixa]] = []
+    somas: list[float] = []
+    for caixa in sorted(caixas, key=lambda item: item.x + item.largura / 2):
+        centro = caixa.x + caixa.largura / 2
+        if colunas and abs(centro - somas[-1] / len(colunas[-1])) <= folga:
+            colunas[-1].append(caixa)
+            somas[-1] += centro
+        else:
+            colunas.append([caixa])
+            somas.append(centro)
+    return colunas
+
+
+def _maior_corrida(coluna: list[Caixa], altura: float) -> list[Caixa]:
+    """Maior sequencia de celulas empilhadas sem vao, de cima para baixo."""
+    ordenada = sorted(coluna, key=lambda item: item.y)
+    corridas: list[list[Caixa]] = [[ordenada[0]]]
+    for caixa in ordenada[1:]:
+        anterior = corridas[-1][-1]
+        vao = caixa.y - anterior.y2
+        if -0.5 * altura <= vao <= 0.5 * altura:
+            corridas[-1].append(caixa)
+        else:
+            corridas.append([caixa])
+    return max(corridas, key=len)
+
+
+_ANGULOS_GRADE = (0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6)  # graus
+_FATORES_FOLGA = (0.6, 0.4, 0.8)
+
+
+def _girar(caixas: list[Caixa], graus: float) -> tuple[list[Caixa], dict[int, Caixa]]:
+    """Gira os centros das celulas em torno do centro do conjunto.
+
+    O tamanho de cada celula e mantido; so a posicao muda. Devolve tambem o
+    mapa de volta para a celula original (por ``id``).
+    """
+    if not graus:
+        return list(caixas), {id(caixa): caixa for caixa in caixas}
+    rad = math.radians(graus)
+    cos, sen = math.cos(rad), math.sin(rad)
+    cx = sum(c.x + c.largura / 2 for c in caixas) / len(caixas)
+    cy = sum(c.y + c.altura / 2 for c in caixas) / len(caixas)
+    giradas: list[Caixa] = []
+    mapa: dict[int, Caixa] = {}
+    for caixa in caixas:
+        dx = caixa.x + caixa.largura / 2 - cx
+        dy = caixa.y + caixa.altura / 2 - cy
+        nx = cx + dx * cos - dy * sen
+        ny = cy + dx * sen + dy * cos
+        nova = Caixa(
+            x=nx - caixa.largura / 2,
+            y=ny - caixa.altura / 2,
+            largura=caixa.largura,
+            altura=caixa.altura,
+        )
+        giradas.append(nova)
+        mapa[id(nova)] = caixa
+    return giradas, mapa
+
+
+def _melhor_grade(caixas: list[Caixa], altura: float, base: float):
+    """Escolhe a inclinacao e a folga que cobrem mais celulas em colunas de grade.
+
+    Empata sempre a favor do menor angulo, e depois da folga mais estreita
+    (ordem de ``_FATORES_FOLGA``), para que uma foto reta nunca seja girada.
+    """
+    melhor = None
+    placar = (-1, 0)  # (celulas na grade, -|angulo|)
+    for graus in _ANGULOS_GRADE:
+        giradas, mapa = _girar(caixas, graus)
+        for fator in _FATORES_FOLGA:
+            folga = max(10.0, fator * base)
+            colunas = _agrupar_colunas(giradas, folga)
+            corridas = [_maior_corrida(coluna, altura) for coluna in colunas]
+            grade = [c for c in corridas if len(c) >= _MIN_LINHAS_GRADE]
+            # Celulas cobertas pelas corridas: coluna fragmentada cobre menos.
+            valor = (sum(len(c) for c in grade), -abs(graus))
+            if valor > placar:
+                placar = valor
+                melhor = (colunas, grade, graus, folga, mapa)
+    return melhor
+
+
+def _estender_por_rotulos(
+    topo: float,
+    tabela: Caixa,
+    caixas_texto: tuple[Caixa, ...],
+    altura: float,
+) -> float:
+    """Sobe o topo apenas sobre faixas formadas so por rotulos de coluna.
+
+    Preserva ``Dia``/``Entrada``/``Saida``/``Intervalo``/``Hora Extra``/
+    ``Assinatura`` quando a grade comeca nos dados. Qualquer faixa com texto
+    que nao seja rotulo impresso interrompe a subida.
+    """
+    atual = topo
+    limite = topo - 3.5 * altura
+    for _ in range(3):
+        faixa = [
+            caixa
+            for caixa in caixas_texto
+            if caixa.texto
+            and caixa.x2 > tabela.x
+            and caixa.x < tabela.x2
+            and caixa.y2 <= atual + 2.0
+            and caixa.y >= limite
+            and (caixa.y + caixa.altura / 2) >= atual - 1.5 * altura
+        ]
+        if not faixa or not all(_rotulos_modelo2(c.texto) for c in faixa):
+            break
+        novo = min(caixa.y for caixa in faixa)
+        if novo >= atual:
+            break
+        atual = novo
+    return atual
+
+
+@dataclass(frozen=True)
+class ResultadoGeometria:
+    """Resultado da avaliacao da grade, com as metricas que levaram a ele.
+
+    ``motivo`` e ``metricas`` servem ao log de diagnostico: sao rotulos fixos e
+    numeros agregados, nunca texto lido da imagem.
+    """
+
+    ancora: Ancora | None
+    motivo: str
+    metricas: dict[str, float | int] = field(default_factory=dict)
+
+    def resumo(self) -> str:
+        partes = [f"geometria={self.motivo}"]
+        for nome, valor in self.metricas.items():
+            partes.append(
+                f"{nome}={valor:.2f}"
+                if isinstance(valor, float)
+                else f"{nome}={valor}"
+            )
+        return " ".join(partes)
+
+
+def avaliar_geometria(
+    modelo: str | None,
+    *,
+    tabela: Caixa,
+    caixas_texto: tuple[Caixa, ...],
+    celulas: tuple[CelulaTabela, ...] = (),
+) -> ResultadoGeometria:
+    """Topo da grade de registros, deduzido da estrutura das celulas.
+
+    Usada somente quando a ancora textual do modelo falha por falta de texto
+    (Modelo 1 sem quinzena; Modelo 2 com cabecalho incompleto). Sem confianca
+    suficiente, ``ancora`` e ``None`` e o chamador deve bloquear a imagem,
+    nunca recortar de forma arbitraria.
+
+    Os Modelos 3, 4 e 5 nunca recebem ancora geometrica.
+    """
+    if modelo == "modelo-1":
+        origem = ORIGEM_GEOMETRIA_MODELO1
+    elif modelo == "modelo-2":
+        origem = ORIGEM_GEOMETRIA_MODELO2
+    else:
+        return ResultadoGeometria(None, "nao_aplicavel")
+
+    caixas = [
+        celula.caixa
+        for celula in celulas
+        if celula.caixa.largura > 0 and celula.caixa.altura > 0
+    ]
+    metricas: dict[str, float | int] = {"celulas": len(caixas)}
+    if len(caixas) < _MIN_LINHAS_GRADE * _MIN_COLUNAS_GRADE:
+        return ResultadoGeometria(None, "poucas_celulas", metricas)
+
+    altura = _mediana([caixa.altura for caixa in caixas])
+    larguras = sorted(caixa.largura for caixa in caixas)
+    base = larguras[len(larguras) // 4]
+    metricas["altura_cel"] = round(altura, 1)
+    metricas["larg_q25"] = round(base, 1)
+
+    melhor = _melhor_grade(caixas, altura, base)
+    colunas, grade, graus, folga, mapa = melhor
+    metricas["colunas"] = len(colunas)
+    metricas["colunas_grade"] = len(grade)
+    metricas["angulo"] = graus
+    metricas["folga"] = round(folga, 1)
+    if len(grade) < _MIN_COLUNAS_GRADE:
+        return ResultadoGeometria(None, "grade_curta", metricas)
+
+    # A grade esta em coordenadas giradas; o topo do recorte volta ao original.
+    originais = [mapa[id(caixa)] for corrida in grade for caixa in corrida]
+    topos = [min(caixa.y for caixa in corrida) for corrida in grade]
+    deriva = (max(topos) - min(topos)) / altura
+    metricas["deriva_alturas"] = round(deriva, 2)
+    if deriva > _DERIVA_MAX_GRADE:
+        return ResultadoGeometria(None, "deriva_alta", metricas)
+
+    esquerda = min(caixa.x for corrida in grade for caixa in corrida)
+    direita = max(caixa.x2 for corrida in grade for caixa in corrida)
+    cobertura = (direita - esquerda) / max(1.0, tabela.largura)
+    metricas["cobertura"] = round(cobertura, 2)
+    if cobertura < _COBERTURA_MIN_GRADE:
+        return ResultadoGeometria(None, "cobertura_baixa", metricas)
+
+    topo = min(caixa.y for caixa in originais)
+    dados = [
+        caixa
+        for caixa in caixas_texto
+        if caixa.texto
+        and _eh_dado(caixa.texto)
+        and caixa.y >= topo - 2.0
+        and caixa.y2 <= tabela.y2 + 2.0
+        and caixa.x2 > tabela.x
+        and caixa.x < tabela.x2
+    ]
+    metricas["dados"] = len(dados)
+    if len(dados) < _MIN_DADOS_GRADE:
+        return ResultadoGeometria(None, "poucos_dados", metricas)
+
+    if modelo == "modelo-2":
+        topo = _estender_por_rotulos(topo, tabela, caixas_texto, altura)
+
+    return ResultadoGeometria(
+        Ancora(y=float(max(tabela.y, topo)), origem=origem), "ok", metricas
+    )
+
+
+def ancora_geometrica(
+    modelo: str | None,
+    *,
+    tabela: Caixa,
+    caixas_texto: tuple[Caixa, ...],
+    celulas: tuple[CelulaTabela, ...] = (),
+) -> Ancora | None:
+    """Atalho de ``avaliar_geometria`` que devolve so a ancora (ou ``None``)."""
+    return avaliar_geometria(
+        modelo, tabela=tabela, caixas_texto=caixas_texto, celulas=celulas
+    ).ancora
